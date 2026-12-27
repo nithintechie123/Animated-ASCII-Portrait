@@ -134,33 +134,83 @@ export default function App() {
   }, [showToast]);
 
   const loadPhotoFile = useCallback(
-    (file) => {
-      if (!file || !file.type.startsWith('image/')) {
-        showToast('Please choose an image file (JPG, PNG, WebP)');
-        return;
-      }
-      const reader = new FileReader();
-      reader.onload = () => {
-        const img = new Image();
-        img.onload = () => {
-          sourceRef.current = img;
-          setPhotoLabel(file.name);
-          setCalibrating(false);
-          setCalibPoints([]);
-          setDebugMode(false);
-          rebuildGrid(img, config, charSize, ramp, {
-            gamma,
-            contrast,
-            localDetail,
-            edgeSharpen,
-            bgTolerance,
-          });
-          revealStartRef.current = timeRef.current;
-          showToast('Loaded photo — press C to align eyes & chin', 3600);
-        };
-        img.src = reader.result;
+    async (file) => {
+      if (!file) return;
+
+      const ext = (file.name || '').split('.').pop().toLowerCase();
+
+      const applySource = (source) => {
+        if (!source || !(source.naturalWidth || source.width) || !(source.naturalHeight || source.height)) {
+          showToast('Could not decode image dimensions. Try another photo.');
+          return;
+        }
+        sourceRef.current = source;
+        setPhotoLabel(file.name);
+        setCalibrating(false);
+        setCalibPoints([]);
+        setDebugMode(false);
+        rebuildGrid(source, config, charSize, ramp, {
+          gamma,
+          contrast,
+          localDetail,
+          edgeSharpen,
+          bgTolerance,
+        });
+        revealStartRef.current = timeRef.current;
+        showToast('Loaded photo — press C to align eyes & chin', 3600);
       };
-      reader.readAsDataURL(file);
+
+      // Try object URL + Image first (most universal for JPG/JPEG/PNG/WebP/GIF)
+      const tryObjectUrl = () =>
+        new Promise((resolve, reject) => {
+          const url = URL.createObjectURL(file);
+          const img = new Image();
+          img.onload = () => {
+            URL.revokeObjectURL(url);
+            resolve(img);
+          };
+          img.onerror = () => {
+            URL.revokeObjectURL(url);
+            reject(new Error('image-load-failed'));
+          };
+          img.src = url;
+        });
+
+      // Prefer createImageBitmap (respects mobile EXIF orientation)
+      if (typeof createImageBitmap === 'function' && ext !== 'svg') {
+        try {
+          const bitmap = await createImageBitmap(file, {
+            imageOrientation: 'from-image',
+          });
+          applySource(bitmap);
+          return;
+        } catch {
+          // Fall through to Image loader
+        }
+      }
+
+      try {
+        const img = await tryObjectUrl();
+        applySource(img);
+      } catch {
+        // Final fallback: FileReader data URL
+        const reader = new FileReader();
+        reader.onload = () => {
+          const img = new Image();
+          img.onload = () => applySource(img);
+          img.onerror = () => {
+            showToast(
+              ext === 'heic' || ext === 'heif'
+                ? 'This browser cannot decode HEIC — try JPG, PNG, or WebP'
+                : 'Could not read this photo file. Try another image format.',
+              3600
+            );
+          };
+          img.src = reader.result;
+        };
+        reader.onerror = () => showToast('Could not read file from disk.');
+        reader.readAsDataURL(file);
+      }
     },
     [bgTolerance, charSize, config, contrast, edgeSharpen, gamma, localDetail, ramp, rebuildGrid, showToast]
   );
@@ -437,7 +487,7 @@ export default function App() {
           Choose photo
           <input
             type="file"
-            accept="image/*"
+            accept="image/*,.jpg,.jpeg,.jfif,.png,.webp,.gif,.bmp,.svg,.avif,.heic,.heif,.tif,.tiff,.ico"
             hidden
             onChange={(e) => {
               const file = e.target.files?.[0];
