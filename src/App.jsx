@@ -12,6 +12,7 @@ import {
   drawDebugOverlay,
   renderLivingPortraitFrame,
 } from './utils/asciiEngine.js';
+import CropModal from './components/CropModal.jsx';
 
 const CALIBRATION_PROMPTS = [
   'Click the eye on the LEFT of the screen',
@@ -48,6 +49,7 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [photoLabel, setPhotoLabel] = useState('GNK Portrait');
+  const [pendingCrop, setPendingCrop] = useState(null); // { source, fileName }
 
   // Calibration workflow (`C` key)
   const [calibrating, setCalibrating] = useState(false);
@@ -133,31 +135,51 @@ export default function App() {
     showToast('Calibration: click left eye, right eye, then chin', 3200);
   }, [showToast]);
 
+  const applyPhotoSource = useCallback(
+    (source, label) => {
+      if (
+        !source ||
+        !(source.naturalWidth || source.width) ||
+        !(source.naturalHeight || source.height)
+      ) {
+        showToast('Could not decode image dimensions. Try another photo.');
+        return;
+      }
+      sourceRef.current = source;
+      setPhotoLabel(label);
+      setPendingCrop(null);
+      setCalibrating(false);
+      setCalibPoints([]);
+      setDebugMode(false);
+      rebuildGrid(source, config, charSize, ramp, {
+        gamma,
+        contrast,
+        localDetail,
+        edgeSharpen,
+        bgTolerance,
+      });
+      revealStartRef.current = timeRef.current;
+      showToast('Loaded photo — press C to align eyes & chin', 3600);
+    },
+    [bgTolerance, charSize, config, contrast, edgeSharpen, gamma, localDetail, ramp, rebuildGrid, showToast]
+  );
+
   const loadPhotoFile = useCallback(
     async (file) => {
       if (!file) return;
 
       const ext = (file.name || '').split('.').pop().toLowerCase();
 
-      const applySource = (source) => {
-        if (!source || !(source.naturalWidth || source.width) || !(source.naturalHeight || source.height)) {
+      const openCropper = (source) => {
+        if (
+          !source ||
+          !(source.naturalWidth || source.width) ||
+          !(source.naturalHeight || source.height)
+        ) {
           showToast('Could not decode image dimensions. Try another photo.');
           return;
         }
-        sourceRef.current = source;
-        setPhotoLabel(file.name);
-        setCalibrating(false);
-        setCalibPoints([]);
-        setDebugMode(false);
-        rebuildGrid(source, config, charSize, ramp, {
-          gamma,
-          contrast,
-          localDetail,
-          edgeSharpen,
-          bgTolerance,
-        });
-        revealStartRef.current = timeRef.current;
-        showToast('Loaded photo — press C to align eyes & chin', 3600);
+        setPendingCrop({ source, fileName: file.name });
       };
 
       // Try object URL + Image first (most universal for JPG/JPEG/PNG/WebP/GIF)
@@ -182,7 +204,7 @@ export default function App() {
           const bitmap = await createImageBitmap(file, {
             imageOrientation: 'from-image',
           });
-          applySource(bitmap);
+          openCropper(bitmap);
           return;
         } catch {
           // Fall through to Image loader
@@ -191,13 +213,13 @@ export default function App() {
 
       try {
         const img = await tryObjectUrl();
-        applySource(img);
+        openCropper(img);
       } catch {
         // Final fallback: FileReader data URL
         const reader = new FileReader();
         reader.onload = () => {
           const img = new Image();
-          img.onload = () => applySource(img);
+          img.onload = () => openCropper(img);
           img.onerror = () => {
             showToast(
               ext === 'heic' || ext === 'heif'
@@ -212,7 +234,7 @@ export default function App() {
         reader.readAsDataURL(file);
       }
     },
-    [bgTolerance, charSize, config, contrast, edgeSharpen, gamma, localDetail, ramp, rebuildGrid, showToast]
+    [showToast]
   );
 
   const handleLoadDemo = () => {
@@ -815,6 +837,16 @@ export default function App() {
         <div className="drop-overlay">
           <span>Drop any photo to turn it into a living ASCII portrait</span>
         </div>
+      )}
+
+      {pendingCrop && (
+        <CropModal
+          source={pendingCrop.source}
+          fileName={pendingCrop.fileName}
+          onApply={(croppedCanvas) => applyPhotoSource(croppedCanvas, pendingCrop.fileName)}
+          onSkip={() => applyPhotoSource(pendingCrop.source, pendingCrop.fileName)}
+          onCancel={() => setPendingCrop(null)}
+        />
       )}
 
       {toast && <div className="toast">{toast}</div>}
