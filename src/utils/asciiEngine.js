@@ -248,10 +248,10 @@ export function analyzePortraitGrid(
   // Monospace character cell aspect ratio (~0.6 width : 1.0 height)
   const cellAspect = 0.6;
   const detailScale = 9.5 / Math.max(5.5, Math.min(18, charSize));
-  const maxCols = 260;
+  const maxCols = 300;
   const minCols = 52;
   const idealCols = Math.round(
-    Math.min(maxCols, Math.max(minCols, (srcW / srcH) * 116 * detailScale))
+    Math.min(maxCols, Math.max(minCols, (srcW / srcH) * 124 * detailScale))
   );
   const cols = idealCols;
   const rows = Math.max(36, Math.round((cols * cellAspect * (srcH / srcW))));
@@ -373,8 +373,9 @@ export function analyzePortraitGrid(
   const pHigh = fgSamples.length > 20 ? fgSamples[Math.floor(fgSamples.length * 0.98)] : 1;
   const lumSpan = Math.max(0.25, pHigh - pLow);
 
-  // 3. Local contrast (radius 2) + Sobel edge gradients
+  // 3. Local contrast (radius 2) + micro-contrast (radius 1 for eyes/nose/mouth) + Sobel edge gradients
   const localLum = new Float32Array(total);
+  const microLum = new Float32Array(total);
   const gradX = new Float32Array(total);
   const gradY = new Float32Array(total);
 
@@ -382,17 +383,25 @@ export function analyzePortraitGrid(
     for (let x = 0; x < cols; x++) {
       let sum = 0;
       let cnt = 0;
+      let mSum = 0;
+      let mCnt = 0;
       for (let dy = -2; dy <= 2; dy++) {
         const ny = y + dy;
         if (ny < 0 || ny >= rows) continue;
         for (let dx = -2; dx <= 2; dx++) {
           const nx = x + dx;
           if (nx < 0 || nx >= cols) continue;
-          sum += lumRaw[ny * cols + nx];
+          const v = lumRaw[ny * cols + nx];
+          sum += v;
           cnt++;
+          if (Math.abs(dx) <= 1 && Math.abs(dy) <= 1) {
+            mSum += v;
+            mCnt++;
+          }
         }
       }
       localLum[y * cols + x] = sum / cnt;
+      microLum[y * cols + x] = mSum / mCnt;
 
       // Sobel 3x3
       const l = (dx, dy) => {
@@ -439,6 +448,22 @@ export function analyzePortraitGrid(
   const bodyPolys = config.body || [];
   const handPoly = config.hand || [];
   const fingers = config.fingers || [];
+
+  // Derive anatomical nose & mouth zones from calibrated eyes/face
+  const eyesMidX = eyes.length === 2 ? (eyes[0].x + eyes[1].x) * 0.5 : face.cx;
+  const eyesMidY = eyes.length === 2 ? (eyes[0].y + eyes[1].y) * 0.5 : face.cy - face.ry * 0.1;
+  const noseZone = {
+    cx: eyesMidX,
+    cy: eyesMidY + face.ry * 0.28,
+    rx: face.rx * 0.24,
+    ry: face.ry * 0.28,
+  };
+  const mouthZone = {
+    cx: eyesMidX,
+    cy: eyesMidY + face.ry * 0.62,
+    rx: face.rx * 0.36,
+    ry: face.ry * 0.16,
+  };
 
   const cells = [];
 
@@ -546,15 +571,55 @@ export function analyzePortraitGrid(
         (y > 0 && isBg[idx - cols]) ||
         (y < rows - 1 && isBg[idx + cols]);
 
-      // Normalize luminance to foreground range + gamma + contrast + facial local detail + Sobel accent
+      // Check anatomical feature zones (eyes + brows, nose, mouth)
+      let inEyeOrBrow = eyeIdx !== -1;
+      if (!inEyeOrBrow) {
+        for (let e = 0; e < eyes.length; e++) {
+          const eye = eyes[e];
+          const browDist = Math.hypot(
+            (nx - eye.x) / (eye.rx * 1.4),
+            (ny - (eye.y - eye.ry * 1.15)) / (eye.ry * 1.65)
+          );
+          if (browDist <= 1.05) {
+            inEyeOrBrow = true;
+            break;
+          }
+        }
+      }
+      const inNose =
+        Math.hypot((nx - noseZone.cx) / noseZone.rx, (ny - noseZone.cy) / noseZone.ry) <= 1.0;
+      const inMouth =
+        Math.hypot((nx - mouthZone.cx) / mouthZone.rx, (ny - mouthZone.cy) / mouthZone.ry) <= 1.0;
+      const isKeyFeature = inEyeOrBrow || inNose || inMouth;
+
+      // Normalize luminance to foreground range + gamma + contrast + anatomical micro-contrast + Sobel accent
       const normLum = clamp01((lum - pLow) / lumSpan);
       const contrasted = clamp01((normLum - 0.5) * contrast + 0.5);
       const gammaLum = Math.pow(contrasted, gamma);
       const detail = lum - localLum[idx];
+      const micro = lum - microLum[idx];
       const edgeMag = Math.hypot(gradX[idx], gradY[idx]);
-      const faceBoost = inFace ? 1.18 : 1.0;
+
+      let featureBoost = 1.0;
+      let microBoost = 0;
+      if (inEyeOrBrow) {
+        featureBoost = 1.65;
+        microBoost = 1.35;
+      } else if (inMouth) {
+        featureBoost = 1.6;
+        microBoost = 1.25;
+      } else if (inNose) {
+        featureBoost = 1.5;
+        microBoost = 1.05;
+      } else if (inFace) {
+        featureBoost = 1.18;
+      }
+
       const finalLum = clamp01(
-        gammaLum + detail * localDetail * faceBoost + (isHair ? 0 : -edgeMag * edgeSharpen * 0.25)
+        gammaLum +
+          detail * localDetail * featureBoost +
+          micro * microBoost +
+          (isHair ? 0 : -edgeMag * edgeSharpen * (isKeyFeature ? 0.42 : 0.25))
       );
 
       const charIdx = Math.min(maxIdx, Math.max(0, Math.round(finalLum * maxIdx)));
@@ -562,10 +627,22 @@ export function analyzePortraitGrid(
 
       if (fingerGlint > 0.65) {
         ch = '0';
+      } else if (eyeIdx !== -1 && lum > 0.88 && normLum > 0.82) {
+        // Preserve eye catchlights
+        ch = '0';
       } else if (isHair && finalLum < 0.3 && edgeMag > 0.24) {
         ch = pickDirectionalStroke(gradX[idx], gradY[idx]);
+      } else if (inMouth && Math.abs(gradY[idx]) > 0.28 && Math.abs(gradY[idx]) > Math.abs(gradX[idx]) * 1.2) {
+        // Crisp horizontal lip parting & cupid's bow
+        ch = finalLum < 0.32 ? '=' : '-';
+      } else if (inEyeOrBrow && edgeMag > 0.26 && finalLum < 0.42) {
+        // Crisp eyelashes, eyelids & eyebrows
+        ch = pickDirectionalStroke(gradX[idx], gradY[idx]);
+      } else if (inNose && edgeMag > 0.3 && finalLum < 0.45) {
+        // Crisp nose bridge & nostril contours
+        ch = pickDirectionalStroke(gradX[idx], gradY[idx]);
       } else if (inFace && eyeIdx === -1 && edgeMag > 0.48 && finalLum < 0.38) {
-        // Crisp directional contours for eyebrows, nose sides, lips, jawline
+        // Jawline & secondary facial contours
         ch = pickDirectionalStroke(gradX[idx], gradY[idx]);
       }
 
@@ -803,11 +880,11 @@ export function renderLivingPortraitFrame({
           ch = '-';
           brightBoost -= 0.16;
         }
-      } else if (c.lum < 0.55) {
-        // Gently shift darker iris/pupil characters toward cursor
-        px += gazeX * cellW * 0.55 * (1 - Math.abs(relX) * 0.5);
-        py += gazeY * cellH * 0.22 * (1 - Math.abs(relY) * 0.5);
-        brightBoost += 0.08;
+      } else if (c.lum < 0.48 && Math.abs(relX) < 0.68 && Math.abs(relY) < 0.72) {
+        // Gently shift only the inner iris/pupil characters toward cursor (keeps lashes sharp)
+        px += gazeX * cellW * 0.5 * (1 - Math.abs(relX) * 0.5);
+        py += gazeY * cellH * 0.2 * (1 - Math.abs(relY) * 0.5);
+        brightBoost += 0.1;
       }
     }
 
